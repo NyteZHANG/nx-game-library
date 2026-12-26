@@ -111,6 +111,8 @@ final class LibraryModel: ObservableObject {
     @Published var buildingFolder: String?
     /// 构建进度面板数据(nil = 无构建)
     @Published var buildProgress: BuildProgress?
+    /// 待确认删除的游戏(nil = 无;右键卡片 → 从库中删除 时置入)
+    @Published var deleteCandidate: Game?
 
     struct BuildProgress {
         var folder: String
@@ -437,6 +439,42 @@ final class LibraryModel: ObservableObject {
         buildProgress = nil
     }
 
+    // MARK: - 删除游戏(右键卡片)
+
+    /// 右键菜单入口:弹确认,确认后整个游戏文件夹移入废纸篓(可找回)
+    func requestDelete(_ g: Game) {
+        if runningFolder == g.folder { alertMessage = "游戏正在运行,先退出再删"; return }
+        if buildingFolder == g.folder { alertMessage = "正在构建该游戏,等结束或取消后再删"; return }
+        deleteCandidate = g
+    }
+
+    func performDelete() {
+        guard let g = deleteCandidate else { return }
+        deleteCandidate = nil
+        let lib = (cfg.library as NSString).expandingTildeInPath
+        let libURL = URL(fileURLWithPath: lib).standardizedFileURL
+        let dir = libURL.appendingPathComponent(g.folder).standardizedFileURL
+        // 防越界:只允许游戏库之下的直接子目录
+        guard dir.path.hasPrefix(libURL.path + "/"),
+              dir.deletingLastPathComponent().path == libURL.path else {
+            alertMessage = "拒绝删除游戏库之外的路径"
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var msg: String
+            do {
+                try FileManager.default.trashItem(at: dir, resultingItemURL: nil)
+                msg = "已移到废纸篓:《\(g.displayName)》\n(含解包/构建/存档,反悔可从废纸篓拖回)"
+            } catch {
+                msg = "删除失败:\(error.localizedDescription)"
+            }
+            DispatchQueue.main.async {
+                self?.refresh()
+                self?.alertMessage = msg
+            }
+        }
+    }
+
     // MARK: - 导入(NSP/XCI → 游戏库)
 
     /// 入口:顶栏导入按钮(选择器)与窗口拖放共用
@@ -509,11 +547,14 @@ final class LibraryModel: ObservableObject {
                 unknown.append(f.lastPathComponent); continue
             }
             let raw = (name.substring(with: m.range(at: 1))).uppercased()
+            // 分类要同时认两种命名惯例(上游只信 content meta,导入只拿得到文件名):
+            // 旧惯例更新档=尾号 8000(黑暗之魂 ...268000);新惯例=低12位 0x800(蟹蟹 ...C42800,
+            // 与 content meta 一致);本体低12位=0;其余(DLC)非0非800。
+            let low12 = (UInt64(raw, radix: 16) ?? 0) & 0xFFF
             let kind: String
-            if raw.hasSuffix("8000") { kind = "update" }
-            else if raw.hasSuffix("0001") { kind = "dlc" }
-            else if raw.hasSuffix("000") { kind = "base" }
-            else { unknown.append(f.lastPathComponent); continue }
+            if raw.hasSuffix("8000") || low12 == 0x800 { kind = "update" }
+            else if low12 == 0 { kind = "base" }
+            else { kind = "dlc" }
             items.append(Item(url: f, kind: kind, titleID: raw))
         }
         guard !items.isEmpty else {
@@ -570,7 +611,7 @@ final class LibraryModel: ObservableObject {
             msg += "\n无法识别(文件名需含 [title ID]):" + unknown.prefix(3).joined(separator: "、")
             if unknown.count > 3 { msg += " 等共\(unknown.count)个" }
         }
-        msg += "\n\n新游戏为「未构建」状态,点「构建新游戏」开始打包。"
+        msg += "\n\n新游戏为「未构建」状态,点封面选中后按 ▶ 会自动开始构建。"
         return msg
     }
 
@@ -913,6 +954,13 @@ struct LibraryView: View {
                                 .buttonStyle(NXPressStyle())
                                 .focusable()
                                 .focused($focusedID, equals: g.id)
+                                .contextMenu {
+                                    Button(role: .destructive) {
+                                        model.requestDelete(g)
+                                    } label: {
+                                        Label("从库中删除…", systemImage: "trash")
+                                    }
+                                }
                             }
                         }
                         .padding(.horizontal, 48)
@@ -993,6 +1041,15 @@ struct LibraryView: View {
             set: { if !$0 { model.alertMessage = nil } }
         )) {
             Button("好", role: .cancel) {}
+        }
+        .alert("从库中删除《\(model.deleteCandidate?.displayName ?? "")》?", isPresented: Binding(
+            get: { model.deleteCandidate != nil },
+            set: { if !$0 { model.deleteCandidate = nil } }
+        )) {
+            Button("删除(移到废纸篓)", role: .destructive) { model.performDelete() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("整个游戏文件夹会移入废纸篓——包括解包、构建产物和存档。")
         }
     }
 

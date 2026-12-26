@@ -50,7 +50,8 @@ A macOS graphical frontend and launcher for [nxnative](https://github.com/seedds
   ```bash
   brew install xcodegen zstd spirv-cross glslang
   brew install --cask dotnet-sdk
-  python3 -m pip install lz4 capstone fonttools "backports.zstd; python_version < '3.14'"
+  python3 -m pip install lz4 "capstone>=5,<6" fonttools zbic "backports.zstd; python_version < '3.14'"
+  # 注:构建时若报缺依赖,server 会按报错里的处方自动安装并重试,通常无需手动跑这行
   ```
 
 - **自备** `prod.keys`(你自己的主机导出的密钥)与游戏备份(NSP/XCI,含更新/DLC)。**仅用于你合法拥有的游戏备份;不要提交进任何仓库。** `.gitignore` 已挡住 `*.keys / *.nsp / *.xci / *.ipa / 游戏库/`。

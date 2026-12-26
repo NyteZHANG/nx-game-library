@@ -208,8 +208,12 @@ enum GameScanner {
         var cd: ObjCBool = false
         if fm.fileExists(atPath: cache.path, isDirectory: &cd), cd.boolValue {
             if let chain = dmshChain(repo: repo) {
+                // 布局两种皆可(2026-12 上游起):目录 b-<chain>/ 或单镜像 b-<chain>.img
+                // (nvn_mtl.m 同判;旧版只认目录,换链重建后曾误判「未构建」)
+                let base = "b-\(chain)"
                 var bd: ObjCBool = false
-                if fm.fileExists(atPath: cache.appendingPathComponent("b-\(chain)").path, isDirectory: &bd), bd.boolValue {
+                if (fm.fileExists(atPath: cache.appendingPathComponent(base).path, isDirectory: &bd) && bd.boolValue)
+                    || fm.fileExists(atPath: cache.appendingPathComponent(base + ".img").path) {
                     return "nvn"
                 }
             } else if let kids = try? fm.contentsOfDirectory(atPath: cache.path),

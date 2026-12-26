@@ -644,6 +644,24 @@ def _log_filename(folder):
     return LOGS_DIR / f'build_{digest}.log'
 
 
+def _pip_prescription(line):
+    """构建脚本的 BuildError 报错自带权威 pip 处方(缺新模块/版本不符时)。
+    例: '... missing modules: zbic (pip install lz4 "capstone>=5,<6" fonttools zbic backports.zstd; ...)'
+    或:  '... Run: <py> -m pip install capstone>=5,<6)'
+    取 'pip install' 之后到 ';' 或 ')' 的参数;不匹配返回 None。"""
+    if 'pip install' not in line or ('missing modules' not in line and 'is unsupported' not in line):
+        return None
+    m = re.search(r'pip install\s+(.+?)(?:[;)]|$)', line)
+    if not m:
+        return None
+    import shlex
+    try:
+        args = shlex.split(m.group(1))
+    except ValueError:
+        return None
+    return args or None
+
+
 def _run_build(cmd, cwd, log_path):
     code = -1
     try:
@@ -664,33 +682,77 @@ def _run_build(cmd, cwd, log_path):
                 if root:
                     env.setdefault('DOTNET_ROOT', root)
                     env.setdefault('DOTNET_ROOT_ARM64', root)
-                proc = subprocess.Popen(
-                    cmd, cwd=str(cwd), env=env,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, encoding='utf-8', errors='replace', bufsize=1,
-                )
-                with STATE_LOCK:
-                    BUILD['proc'] = proc
-                for line in proc.stdout:
-                    line = line.rstrip('\n')
+
+                def say(msg):
+                    _push_event({'ev': 'say', 'msg': msg})
                     try:
-                        logf.write(line + '\n')
+                        logf.write(msg + '\n')
+                        logf.flush()
+                    except Exception:
+                        pass
+
+                pip_remedied = False
+                while True:  # 依赖自愈:失败且报错带 pip 处方 → 装依赖重试一次(最多一轮)
+                    with STATE_LOCK:
+                        if BUILD.get('cancel'):
+                            code = -1
+                            say('[server] 已取消构建')
+                            break
+                    proc = subprocess.Popen(
+                        cmd, cwd=str(cwd), env=env,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, encoding='utf-8', errors='replace', bufsize=1,
+                    )
+                    with STATE_LOCK:
+                        BUILD['proc'] = proc
+                    rx = None
+                    for line in proc.stdout:
+                        line = line.rstrip('\n')
+                        try:
+                            logf.write(line + '\n')
+                        except ValueError:
+                            pass
+                        logf.flush()
+                        if rx is None:
+                            rx = _pip_prescription(line)
+                        try:
+                            ev = json.loads(line)
+                        except ValueError:
+                            if line.strip():
+                                _push_event({'ev': 'say', 'msg': line})
+                            continue
+                        if isinstance(ev, dict) and 'ev' in ev:
+                            _push_event(ev)
+                    code = proc.wait()
+                    try:
+                        logf.write(f'===== build end, exit {code} =====\n')
                     except ValueError:
                         pass
-                    logf.flush()
+                    with STATE_LOCK:
+                        cancelled = bool(BUILD.get('cancel'))
+                    if code == 0 or cancelled or pip_remedied or not rx:
+                        break
+                    pip_remedied = True
+                    say(f'[server] 构建报缺少 Python 依赖,自动安装: {" ".join(rx)}')
                     try:
-                        ev = json.loads(line)
-                    except ValueError:
-                        if line.strip():
-                            _push_event({'ev': 'say', 'msg': line})
-                        continue
-                    if isinstance(ev, dict) and 'ev' in ev:
-                        _push_event(ev)
-                code = proc.wait()
-                try:
-                    logf.write(f'===== build end, exit {code} =====\n')
-                except ValueError:
-                    pass
+                        p = subprocess.run(
+                            [cmd[0], '-m', 'pip', 'install'] + rx,
+                            cwd=str(cwd), env=env, capture_output=True, text=True,
+                            encoding='utf-8', errors='replace', timeout=600,
+                        )
+                    except Exception as e:
+                        say(f'[server] 依赖安装失败: {e}')
+                        break
+                    tail = ' | '.join(((p.stdout or '') + (p.stderr or '')).strip().splitlines()[-3:])
+                    try:
+                        logf.write(f'pip install → exit {p.returncode}: {tail}\n')
+                        logf.flush()
+                    except Exception:
+                        pass
+                    if p.returncode != 0:
+                        say(f'[server] 依赖安装失败(退出码 {p.returncode}): {tail[:280]}')
+                        break
+                    say('[server] 依赖安装完成,重试构建…')
     except Exception as e:
         _push_event({'ev': 'say', 'msg': f'[server] 构建启动失败: {e}'})
         code = -1
@@ -730,6 +792,10 @@ def start_build(cfg, folder):
         pick_build_python(), str(BUILD_SCRIPT), str(path),
         '-k', str(keys_path),
         '--progress', 'json',
+        # 只编 Mac 跑游戏需要的东西(Mac 着色器 + 宿主)。iPhone/IPA 流程对本项目无用,
+        # 且它的 keep_mac 逻辑在换链后只编 iOS——Mac 镜像里只剩 .metal 源码没有 metallib,
+        # 宿主加载全部失败 → 有声无画黑屏(2026-12-08 实锤)。
+        '--platform', 'mac',
     ]
     lang = (cfg.get('language') or '').strip()
     if lang:
@@ -834,10 +900,12 @@ def _msl_kind(build_dir):
         try:
             chain = _dmsh_chain()
             if chain:
-                # 宿主只认 b-<当前链版本>:链已变而只有旧 b-* 时按缺库处理(启动也只会黑屏)
-                if (cache / f'b-{chain}').is_dir():
+                # 宿主只认 b-<当前链版本>:链已变而只有旧 b-* 时按缺库处理(启动也只会黑屏)。
+                # 布局两种皆可(2026-12 上游起):目录 b-<chain>/ 或单镜像文件 b-<chain>.img
+                # (nvn_mtl.m 10005 行同判:目录与 .img 都认)
+                if (cache / f'b-{chain}').is_dir() or (cache / f'b-{chain}.img').is_file():
                     return 'nvn'
-            elif any(p.is_dir() for p in cache.glob('b-*')):
+            elif any(p.is_dir() or p.suffix == '.img' for p in cache.glob('b-*')):
                 return 'nvn'
         except OSError:
             pass
